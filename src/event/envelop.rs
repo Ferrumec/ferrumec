@@ -53,7 +53,12 @@ use super::EventStream;
 ///
 /// [`EventMetaData::new`] fills in a fresh `event_id`, version `"v1"` and the
 /// current time; the other fields start empty and are set with the `with_*`
-/// builders.
+/// builders. [`Event::new`] uses [`EventMetaData::for_type`] instead, so the
+/// version comes from [`EventType::VERSION`](super::EventType::VERSION).
+///
+/// When an event goes through the `Outbox`, empty `producer`,
+/// `correlation_id`, `session_id` and `user_id` fields are filled from the
+/// outbox's producer name and the ambient [`SessionData`](super::SessionData).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventMetaData {
     /// Unique ID of this event. Subscribers can use it to deduplicate
@@ -100,6 +105,14 @@ impl EventMetaData {
         }
     }
 
+    /// Like [`new`](EventMetaData::new), but with `event_version` taken from
+    /// [`EventType::VERSION`](super::EventType::VERSION) of `T`.
+    pub fn for_type<T: super::EventType>() -> Self {
+        let mut metadata = Self::new();
+        metadata.event_version = T::VERSION.to_string();
+        metadata
+    }
+
     /// Sets the producing service's name.
     pub fn with_producer(mut self, producer: impl Into<String>) -> Self {
         self.producer = Some(producer.into());
@@ -134,12 +147,40 @@ impl EventMetaData {
         self.audience = aud;
         self
     }
+
+    /// Returns a copy with the empty `producer`, `correlation_id`,
+    /// `session_id` and `user_id` fields filled in from `producer` and the
+    /// ambient [`SessionData`]. Values that are already set are kept.
+    #[cfg(any(feature = "pg", feature = "lite"))]
+    pub(crate) fn stamped(&self, producer: Option<&str>) -> Self {
+        let mut metadata = self.clone();
+        if metadata.producer.is_none() {
+            metadata.producer = producer.map(str::to_owned);
+        }
+        if let Some(session) = super::SessionData::current() {
+            metadata.correlation_id = metadata.correlation_id.or(session.request_id);
+            metadata.session_id = metadata.session_id.or(session.session_id);
+            metadata.user_id = metadata.user_id.or(session.user_id);
+        }
+        metadata
+    }
+}
+
+/// Borrowed twin of [`Event`], so an event can be serialized with adjusted
+/// metadata without cloning the payload. Must keep the same JSON shape.
+#[cfg(any(feature = "pg", feature = "lite"))]
+#[derive(Serialize)]
+struct EnvelopeRef<'a, T> {
+    metadata: EventMetaData,
+    payload: &'a T,
 }
 
 /// A payload together with its [`EventMetaData`]: the unit that is published
 /// and delivered.
 ///
-/// Build one with [`Event::new`], chain the `with_*` builders, then publish it
+/// Build one with [`Event::new`] (which takes the version from
+/// [`EventType::VERSION`](super::EventType::VERSION)), chain the `with_*`
+/// builders, then publish it
 /// with [`Event::publish`] or hand it to an `Outbox`. On the
 /// wire it is the JSON object `{"metadata": ..., "payload": ...}`.
 ///
@@ -160,10 +201,25 @@ pub struct Event<T> {
 }
 
 impl<T: super::EventType + Sync> Event<T> {
-    /// Wraps `payload` with fresh metadata.
+    /// Wraps `payload` with fresh metadata whose `event_version` is
+    /// [`T::VERSION`](super::EventType::VERSION).
     pub fn new(payload: T) -> Self {
-        let metadata = EventMetaData::new();
+        let metadata = EventMetaData::for_type::<T>();
         Self { metadata, payload }
+    }
+
+    /// Serializes the event for the outbox: the same JSON as
+    /// [`publish`](Event::publish) would send, but with `producer` and the
+    /// ambient session data filled into any metadata fields still empty.
+    #[cfg(any(feature = "pg", feature = "lite"))]
+    pub(crate) fn encode_stamped(
+        &self,
+        producer: Option<&str>,
+    ) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(&EnvelopeRef {
+            metadata: self.metadata.stamped(producer),
+            payload: &self.payload,
+        })
     }
     /// Serializes the event to JSON and publishes it on `T::SUBJECT`.
     ///
@@ -225,5 +281,110 @@ impl<T: super::EventType + Sync> Event<T> {
     {
         self.metadata.audience.push(aud.into());
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::EventType;
+
+    #[derive(Serialize, Deserialize, PartialEq, Debug)]
+    struct Versioned {
+        n: u32,
+    }
+
+    impl EventType for Versioned {
+        const SUBJECT: &'static str = "test.versioned";
+        const VERSION: &'static str = "v3";
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Defaulted;
+
+    impl EventType for Defaulted {
+        const SUBJECT: &'static str = "test.defaulted";
+    }
+
+    #[test]
+    fn event_takes_version_from_its_type() {
+        assert_eq!(Event::new(Versioned { n: 1 }).metadata.event_version, "v3");
+        assert_eq!(Event::new(Defaulted).metadata.event_version, "v1");
+    }
+
+    #[cfg(any(feature = "pg", feature = "lite"))]
+    mod stamping {
+        use super::*;
+        use crate::event::SessionData;
+
+        fn decode(bytes: &[u8]) -> Event<Versioned> {
+            serde_json::from_slice(bytes).unwrap()
+        }
+
+        #[tokio::test]
+        async fn fills_empty_fields_from_producer_and_session() {
+            let (req, ses, user) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            let event = Event::new(Versioned { n: 7 });
+            let bytes = SessionData::new()
+                .with_request_id(req)
+                .with_session_id(ses)
+                .with_user_id(user)
+                .scope(async { event.encode_stamped(Some("svc")).unwrap() })
+                .await;
+
+            let got = decode(&bytes);
+            assert_eq!(got.payload, Versioned { n: 7 });
+            assert_eq!(got.metadata.event_id, event.metadata.event_id);
+            assert_eq!(got.metadata.event_version, "v3");
+            assert_eq!(got.metadata.producer.as_deref(), Some("svc"));
+            assert_eq!(got.metadata.correlation_id, Some(req));
+            assert_eq!(got.metadata.session_id, Some(ses));
+            assert_eq!(got.metadata.user_id, Some(user));
+            // The original event is untouched.
+            assert!(event.metadata.producer.is_none());
+        }
+
+        #[tokio::test]
+        async fn explicit_values_win() {
+            let (mine, ambient) = (Uuid::new_v4(), Uuid::new_v4());
+            let event = Event::new(Versioned { n: 1 })
+                .with_producer("explicit")
+                .with_user_id(mine)
+                .with_correlation_id(mine);
+            let bytes = SessionData::new()
+                .with_request_id(ambient)
+                .with_user_id(ambient)
+                .scope(async { event.encode_stamped(Some("outbox")).unwrap() })
+                .await;
+
+            let got = decode(&bytes).metadata;
+            assert_eq!(got.producer.as_deref(), Some("explicit"));
+            assert_eq!(got.user_id, Some(mine));
+            assert_eq!(got.correlation_id, Some(mine));
+        }
+
+        #[tokio::test]
+        async fn without_a_scope_only_the_producer_is_applied() {
+            let bytes = Event::new(Versioned { n: 1 })
+                .encode_stamped(Some("svc"))
+                .unwrap();
+            let got = decode(&bytes).metadata;
+            assert_eq!(got.producer.as_deref(), Some("svc"));
+            assert!(got.correlation_id.is_none());
+            assert!(got.user_id.is_none());
+            assert!(got.session_id.is_none());
+        }
+
+        #[test]
+        fn envelope_ref_matches_event_shape() {
+            let event = Event::new(Versioned { n: 9 });
+            let a = serde_json::to_value(&event).unwrap();
+            let b = serde_json::to_value(&EnvelopeRef {
+                metadata: event.metadata.clone(),
+                payload: &event.payload,
+            })
+            .unwrap();
+            assert_eq!(a, b);
+        }
     }
 }

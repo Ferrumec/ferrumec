@@ -64,6 +64,16 @@ mod pg {
     /// - **Safe to run on many instances.** Pending rows are claimed with
     ///   `FOR UPDATE SKIP LOCKED`.
     ///
+    /// # Producer and session data
+    ///
+    /// Set the service name once with [`Outbox::with_producer`]. On every
+    /// [`push`](Outbox::push), fields the event leaves empty are filled in:
+    /// `producer` from the outbox, and `correlation_id` (the request id),
+    /// `session_id` and `user_id` from the ambient
+    /// [`SessionData`](crate::event::SessionData). Values set on the event
+    /// itself always win. This happens in `push`, in the caller's task, because
+    /// the background publisher cannot see the request's task-local.
+    ///
     /// # Storage
     ///
     /// [`Outbox::new`] creates the `outbox_events` table and a partial index on
@@ -74,6 +84,7 @@ mod pg {
     /// stay in the table and are sent by the next instance.
     pub struct Outbox {
         worker: JoinHandle<()>,
+        producer: Option<Arc<str>>,
     }
 
     impl Outbox {
@@ -106,7 +117,19 @@ mod pg {
             listener.listen(CHANNEL).await?;
 
             let worker = tokio::spawn(run(database, stream, listener));
-            Ok(Self { worker })
+            Ok(Self {
+                worker,
+                producer: None,
+            })
+        }
+
+        /// Sets the producer name stamped on events that don't carry one.
+        ///
+        /// Chain it onto [`Outbox::new`]; it affects only later calls to
+        /// [`push`](Outbox::push), and an event's own `producer` always wins.
+        pub fn with_producer(mut self, producer: impl Into<String>) -> Self {
+            self.producer = Some(Arc::from(producer.into()));
+            self
         }
 
         /// Writes `event` to the outbox using the caller's transaction and wakes
@@ -117,7 +140,9 @@ mod pg {
         /// therefore never wakes up before the row is visible, and a rollback
         /// wakes nobody.
         ///
-        /// The event is stored as JSON together with its `T::SUBJECT`. Nothing is
+        /// The event is stored as JSON together with its `T::SUBJECT`, with the
+        /// outbox's producer and the ambient session data filled into any
+        /// metadata fields the event left empty. Nothing is
         /// published by this call; the event is sent only after `tx` commits. If
         /// the transaction rolls back, the event is discarded with it.
         ///
@@ -135,7 +160,7 @@ mod pg {
             event: &Event<T>,
             tx: &mut Transaction<'_, Postgres>,
         ) -> Result<(), EventError> {
-            let payload = serde_json::to_vec(event)?;
+            let payload = event.encode_stamped(self.producer.as_deref())?;
 
             sqlx::query(
                 "INSERT INTO outbox_events (event_id, subject, payload) VALUES ($1, $2, $3)",
@@ -337,6 +362,16 @@ mod lite {
     ///   than once, and order across them is not guaranteed. Prefer a single
     ///   publisher per database.
     ///
+    /// # Producer and session data
+    ///
+    /// Set the service name once with [`Outbox::with_producer`]. On every
+    /// [`push`](Outbox::push), fields the event leaves empty are filled in:
+    /// `producer` from the outbox, and `correlation_id` (the request id),
+    /// `session_id` and `user_id` from the ambient
+    /// [`SessionData`](crate::event::SessionData). Values set on the event
+    /// itself always win. This happens in `push`, in the caller's task, because
+    /// the background publisher cannot see the request's task-local.
+    ///
     /// # Storage
     ///
     /// [`Outbox::new`] creates the `outbox_events` table and a partial index on
@@ -352,6 +387,7 @@ mod lite {
     pub struct Outbox {
         worker: JoinHandle<()>,
         notify: Arc<Notify>,
+        producer: Option<Arc<str>>,
     }
 
     impl Outbox {
@@ -377,12 +413,27 @@ mod lite {
             notify.notify_one();
 
             let worker = tokio::spawn(run(database, stream, notify.clone()));
-            Ok(Self { worker, notify })
+            Ok(Self {
+                worker,
+                notify,
+                producer: None,
+            })
+        }
+
+        /// Sets the producer name stamped on events that don't carry one.
+        ///
+        /// Chain it onto [`Outbox::new`]; it affects only later calls to
+        /// [`push`](Outbox::push), and an event's own `producer` always wins.
+        pub fn with_producer(mut self, producer: impl Into<String>) -> Self {
+            self.producer = Some(Arc::from(producer.into()));
+            self
         }
 
         /// Writes `event` to the outbox using the caller's transaction.
         ///
-        /// The event is stored as JSON together with its `T::SUBJECT`. Nothing is
+        /// The event is stored as JSON together with its `T::SUBJECT`, with the
+        /// outbox's producer and the ambient session data filled into any
+        /// metadata fields the event left empty. Nothing is
         /// published by this call; the event is sent only after `tx` commits. If
         /// the transaction rolls back, the event is discarded with it.
         ///
@@ -400,7 +451,7 @@ mod lite {
             event: &Event<T>,
             tx: &mut Transaction<'_, Sqlite>,
         ) -> Result<(), EventError> {
-            let payload = serde_json::to_vec(event)?;
+            let payload = event.encode_stamped(self.producer.as_deref())?;
 
             sqlx::query(
                 "INSERT INTO outbox_events (event_id, subject, payload) VALUES ($1, $2, $3)",
@@ -534,6 +585,88 @@ mod lite {
         match failure {
             Some(e) => Err(e),
             None => Ok(published.len()),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::event::{LocalEventStream, SessionData};
+        use serde::{Deserialize, Serialize};
+        use sqlx::sqlite::SqlitePoolOptions;
+        use uuid::Uuid;
+
+        #[derive(Serialize, Deserialize)]
+        struct Ping {
+            n: u32,
+        }
+
+        impl EventType for Ping {
+            const SUBJECT: &'static str = "test.ping";
+            const VERSION: &'static str = "v2";
+        }
+
+        async fn outbox() -> (Outbox, SqlitePool) {
+            // One connection: every connection to `:memory:` is its own database.
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap();
+            let outbox = Outbox::new(pool.clone(), Arc::new(LocalEventStream::new(16)))
+                .await
+                .unwrap()
+                .with_producer("test-service");
+            (outbox, pool)
+        }
+
+        async fn push(outbox: &Outbox, pool: &SqlitePool, event: Event<Ping>) {
+            let mut tx = pool.begin().await.unwrap();
+            outbox.push(&event, &mut tx).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        async fn stored(pool: &SqlitePool) -> Event<Ping> {
+            let bytes: Vec<u8> = sqlx::query_scalar("SELECT payload FROM outbox_events")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        #[tokio::test]
+        async fn push_stamps_producer_version_and_session() {
+            let (outbox, pool) = outbox().await;
+            let (req, ses, user) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+
+            SessionData::new()
+                .with_request_id(req)
+                .with_session_id(ses)
+                .scope(async {
+                    SessionData::update(|s| s.user_id = Some(user));
+                    push(&outbox, &pool, Event::new(Ping { n: 1 })).await;
+                })
+                .await;
+
+            let got = stored(&pool).await;
+            assert_eq!(got.payload.n, 1);
+            assert_eq!(got.metadata.event_version, "v2");
+            assert_eq!(got.metadata.producer.as_deref(), Some("test-service"));
+            assert_eq!(got.metadata.correlation_id, Some(req));
+            assert_eq!(got.metadata.session_id, Some(ses));
+            assert_eq!(got.metadata.user_id, Some(user));
+        }
+
+        #[tokio::test]
+        async fn push_outside_a_scope_only_adds_the_producer() {
+            let (outbox, pool) = outbox().await;
+            push(&outbox, &pool, Event::new(Ping { n: 2 })).await;
+
+            let got = stored(&pool).await.metadata;
+            assert_eq!(got.producer.as_deref(), Some("test-service"));
+            assert!(got.correlation_id.is_none());
+            assert!(got.session_id.is_none());
+            assert!(got.user_id.is_none());
         }
     }
 }
