@@ -23,11 +23,9 @@ pub trait Module: Send + Sync + 'static {
     /// Called once per Actix worker. `namespace` is the name the module was
     /// registered under in [`modules!`](crate::modules); use it as the URL
     /// scope so modules don't collide.
-    fn configure(
+    fn router(
         self: std::sync::Arc<Self>,
-        service_conf: &mut actix_web::web::ServiceConfig,
-        namespace: &str,
-    );
+    )->axum::Router;
 }
 
 /// Builds several [`Module`]s from one [`Infra`] value.

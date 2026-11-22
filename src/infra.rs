@@ -29,9 +29,11 @@ mod pg {
     use crate::event::EventStream;
     use crate::event::LocalEventStream;
     use crate::infra::Status;
-    #[cfg(feature = "web")]
-    use actix_web::{HttpResponse, web};
     use async_trait::async_trait;
+    #[cfg(feature = "web")]
+    use axum::{
+        Json, Router, http::StatusCode, routing::get,
+    };
     use sqlx::PgPool;
     use sqlx::postgres::PgPoolOptions;
     use std::sync::Arc;
@@ -79,22 +81,23 @@ mod pg {
         ///
         /// Requires the `web` feature.
         #[cfg(feature = "web")]
-        fn configure(&self, cfg: &mut web::ServiceConfig, endpoint: &str) {
-            let infra = self.clone();
-            cfg.route(
+        fn configure(&self, router: Router, endpoint: &str) -> Router {
+            let infra = Arc::new(self.clone());
+            router.route(
                 endpoint,
-                web::get().to(move || {
+                get({
                     let infra = infra.clone();
-                    async move {
+                    move || async move {
                         let status = infra.health_check().await;
-                        if status.is_healthy() {
-                            HttpResponse::Ok().json(status)
+                        let code = if status.is_healthy() {
+                            StatusCode::OK
                         } else {
-                            HttpResponse::ServiceUnavailable().json(status)
-                        }
+                            StatusCode::SERVICE_UNAVAILABLE
+                        };
+                        (code, Json(status))
                     }
                 }),
-            );
+            )
         }
     }
 
@@ -172,9 +175,11 @@ mod lite {
     use crate::event::EventStream;
     use crate::event::LocalEventStream;
     use crate::infra::Status;
-    #[cfg(feature = "web")]
-    use actix_web::{HttpResponse, web};
     use async_trait::async_trait;
+    #[cfg(feature = "web")]
+    use axum::{
+        Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::get,
+    };
     use sqlx::SqlitePool;
     use sqlx::sqlite::SqlitePoolOptions;
     use std::sync::Arc;
@@ -221,22 +226,23 @@ mod lite {
         ///
         /// Requires the `web` feature.
         #[cfg(feature = "web")]
-        fn configure(&self, cfg: &mut web::ServiceConfig, endpoint: &str) {
-            let infra = self.clone();
-            cfg.route(
+        fn configure(&self, router: Router, endpoint: &str) -> Router {
+            let infra = Arc::new(self.clone());
+            router.route(
                 endpoint,
-                web::get().to(move || {
+                get({
                     let infra = infra.clone();
-                    async move {
+                    move || async move {
                         let status = infra.health_check().await;
-                        if status.is_healthy() {
-                            HttpResponse::Ok().json(status)
+                        let code = if status.is_healthy() {
+                            StatusCode::OK
                         } else {
-                            HttpResponse::ServiceUnavailable().json(status)
-                        }
+                            StatusCode::SERVICE_UNAVAILABLE
+                        };
+                        (code, Json(status))
                     }
                 }),
-            );
+            )
         }
     }
 
